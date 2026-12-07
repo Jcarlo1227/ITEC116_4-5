@@ -31,3 +31,35 @@
 .btn.danger:hover{background:#862c37;border-color:#862c37;box-shadow:0 5px 14px #a0354225}
 .btn.ghost.danger{background:#fdf0f1;color:#9b303b;border-color:#f0ced2}
 .btn.ghost.danger:hover{background:#fbe3e5;box-shadow:none;transform:none}
+
+/* Term switch in the top bar, and the controls the newer pages add. */
+.topbar-right { display: flex; align-items: center; gap: .75rem; }
+.term-switch { display: flex; align-items: center; gap: .4rem; margin: 0; }
+.term-switch select {
+    padding: .35rem .6rem; border: 1px solid var(--line, #d7dce4); border-radius: 8px;
+    background: var(--surface, #fff); color: inherit; font: inherit; font-size: .85rem; max-width: 15rem;
+}
+.sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+.copy-btn { margin-top: .5rem; }
+code.break { word-break: break-all; font-size: .78rem; }
+.sample {
+    background: var(--surface-2, #f4f6f9); border: 1px solid var(--line, #d7dce4);
+    border-radius: 8px; padding: .7rem .8rem; font-size: .78rem; overflow-x: auto; white-space: pre;
+}
+details summary { cursor: pointer; font-size: .85rem; margin-top: .6rem; }
+.team-list { list-style: none; margin: .5rem 0 1rem; padding: 0; display: grid; gap: .45rem; }
+.team-list li {
+    display: flex; align-items: center; justify-content: space-between; gap: .75rem;
+    padding: .5rem .65rem; border: 1px solid var(--line, #d7dce4); border-radius: 8px;
+}
+.team-list form { margin: 0; }
+.team-list small { display: block; color: var(--muted, #6b7280); font-size: .75rem; }
+input[type="file"] { font: inherit; font-size: .85rem; }
+@media (max-width: 640px) {
+    .topbar-right { flex-direction: column; align-items: flex-end; gap: .3rem; }
+    .term-switch select { max-width: 11rem; }
+    .team-list li { flex-direction: column; align-items: flex-start; }
+}

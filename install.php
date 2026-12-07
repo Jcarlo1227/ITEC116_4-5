@@ -6,7 +6,7 @@ declare(strict_types=1);
 // stays the single source of truth and is still importable in phpMyAdmin.
 
 // Raised whenever setup.sql gains something an existing database also needs.
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 9;
 
 const DB_OPTIONS = [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
@@ -56,6 +56,36 @@ function connectDatabase(array $config): PDO {
         error_log("Student monitor: created missing database `$name`.");
         return $pdo;
     }
+}
+
+// Schema probes, so an upgrade step can be written to run twice safely.
+function hasTable(PDO $pdo, string $table): bool {
+    return (bool)$pdo->query("SELECT 1 FROM information_schema.tables
+        WHERE table_schema=DATABASE() AND table_name='$table'")->fetch();
+}
+function hasColumn(PDO $pdo, string $table, string $column): bool {
+    return (bool)$pdo->query("SELECT 1 FROM information_schema.columns
+        WHERE table_schema=DATABASE() AND table_name='$table' AND column_name='$column'")->fetch();
+}
+function hasIndex(PDO $pdo, string $table, string $index): bool {
+    return (bool)$pdo->query("SELECT 1 FROM information_schema.statistics
+        WHERE table_schema=DATABASE() AND table_name='$table' AND index_name='$index'")->fetch();
+}
+function hasConstraint(PDO $pdo, string $table, string $name): bool {
+    return (bool)$pdo->query("SELECT 1 FROM information_schema.table_constraints
+        WHERE table_schema=DATABASE() AND table_name='$table' AND constraint_name='$name'")->fetch();
+}
+// The active term, created if the table is still empty. Upgrades need one
+// before attendance and grades can be given a NOT NULL term.
+function activeTermId(PDO $pdo): int {
+    $id = $pdo->query('SELECT id FROM terms WHERE is_active=1 ORDER BY id LIMIT 1')->fetchColumn();
+    if ($id !== false) return (int)$id;
+    $id = $pdo->query('SELECT id FROM terms ORDER BY id LIMIT 1')->fetchColumn();
+    if ($id !== false) { $pdo->exec('UPDATE terms SET is_active=1 WHERE id='.(int)$id); return (int)$id; }
+    $year = (int)date('n') >= 6 ? (int)date('Y') : (int)date('Y') - 1;
+    $pdo->prepare('INSERT INTO terms (school_year,semester,is_active) VALUES (?,?,1)')
+        ->execute([$year.'-'.($year + 1), (int)date('n') >= 6 && (int)date('n') <= 10 ? '1st' : '2nd']);
+    return (int)$pdo->lastInsertId();
 }
 
 // Additive upgrades for databases installed by an earlier version. Every
@@ -120,6 +150,170 @@ function migrations(): array {
                 if ($existing !== false) $pdo->exec("ALTER TABLE record_audit DROP FOREIGN KEY `$existing`");
                 $pdo->exec('ALTER TABLE record_audit ADD CONSTRAINT fk_audit_student
                     FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE SET NULL');
+            },
+        ],
+        // School year and semester. Existing records join the first term, so a
+        // database upgraded from an earlier release reads exactly as before.
+        5 => [
+            "CREATE TABLE IF NOT EXISTS terms (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                school_year VARCHAR(9) NOT NULL,
+                semester ENUM('1st','2nd','Summer') NOT NULL,
+                is_active TINYINT(1) NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY uq_term (school_year, semester),
+                INDEX idx_term_active (is_active)
+            ) ENGINE=InnoDB",
+            function (PDO $pdo): void {
+                $term = activeTermId($pdo);
+                foreach (['attendance', 'grades'] as $table) {
+                    if (!hasColumn($pdo, $table, 'term_id')) {
+                        $pdo->exec("ALTER TABLE $table ADD COLUMN term_id INT UNSIGNED NULL AFTER student_id");
+                    }
+                    $pdo->exec("UPDATE $table SET term_id=$term WHERE term_id IS NULL");
+                    $pdo->exec("ALTER TABLE $table MODIFY term_id INT UNSIGNED NOT NULL");
+                    if (!hasConstraint($pdo, $table, "fk_{$table}_term")) {
+                        $pdo->exec("ALTER TABLE $table ADD CONSTRAINT fk_{$table}_term
+                            FOREIGN KEY (term_id) REFERENCES terms(id) ON DELETE RESTRICT");
+                    }
+                }
+                if (!hasIndex($pdo, 'attendance', 'idx_attendance_term')) {
+                    $pdo->exec('ALTER TABLE attendance ADD INDEX idx_attendance_term (term_id, attendance_date)');
+                }
+            },
+        ],
+        // Subjects become a real list with units, so the overall mark can be a
+        // unit-weighted GWA. Existing free-text subjects are converted in place.
+        6 => [
+            "CREATE TABLE IF NOT EXISTS subjects (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                code VARCHAR(20) NOT NULL UNIQUE,
+                title VARCHAR(100) NOT NULL,
+                units DECIMAL(3,1) NOT NULL DEFAULT 3.0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT chk_units CHECK (units > 0 AND units <= 12)
+            ) ENGINE=InnoDB",
+            function (PDO $pdo): void {
+                if (!hasColumn($pdo, 'grades', 'subject')) return;   // already converted
+                if (!hasColumn($pdo, 'grades', 'subject_id')) {
+                    $pdo->exec('ALTER TABLE grades ADD COLUMN subject_id INT UNSIGNED NULL AFTER student_id');
+                }
+                // One subject row per distinct name, with a code that stays unique
+                // even when two long names share their first twenty characters.
+                $names = $pdo->query('SELECT DISTINCT subject FROM grades WHERE subject_id IS NULL')
+                    ->fetchAll(PDO::FETCH_COLUMN);
+                $find = $pdo->prepare('SELECT id FROM subjects WHERE code=? OR title=? LIMIT 1');
+                $taken = $pdo->prepare('SELECT 1 FROM subjects WHERE code=?');
+                $insert = $pdo->prepare('INSERT INTO subjects (code,title,units) VALUES (?,?,3.0)');
+                $assign = $pdo->prepare('UPDATE grades SET subject_id=? WHERE subject=? AND subject_id IS NULL');
+                foreach ($names as $name) {
+                    $find->execute([mb_substr((string)$name, 0, 20), $name]);
+                    $id = $find->fetchColumn();
+                    if ($id === false) {
+                        $base = mb_substr((string)$name, 0, 20);
+                        $code = $base;
+                        for ($n = 2; ; $n++) {
+                            $taken->execute([$code]);
+                            if (!$taken->fetch()) break;
+                            $code = mb_substr($base, 0, 20 - strlen((string)$n) - 1).'-'.$n;
+                        }
+                        $insert->execute([$code, mb_substr((string)$name, 0, 100)]);
+                        $id = (int)$pdo->lastInsertId();
+                    }
+                    $assign->execute([$id, $name]);
+                }
+                $pdo->exec('ALTER TABLE grades MODIFY subject_id INT UNSIGNED NOT NULL');
+                // uq_grade leads with student_id, so it is also the index the
+                // student_id foreign key relies on. A scaffold index holds that
+                // place while the unique key is replaced, or InnoDB refuses the
+                // drop with error 1553.
+                if (hasIndex($pdo, 'grades', 'uq_grade')) {
+                    if (!hasIndex($pdo, 'grades', 'tmp_grade_student')) {
+                        $pdo->exec('ALTER TABLE grades ADD INDEX tmp_grade_student (student_id)');
+                    }
+                    $pdo->exec('ALTER TABLE grades DROP INDEX uq_grade');
+                }
+                $pdo->exec('ALTER TABLE grades ADD UNIQUE KEY uq_grade (student_id, subject_id, period, term_id)');
+                if (hasIndex($pdo, 'grades', 'tmp_grade_student')) {
+                    $pdo->exec('ALTER TABLE grades DROP INDEX tmp_grade_student');
+                }
+                if (!hasConstraint($pdo, 'grades', 'fk_grades_subject')) {
+                    $pdo->exec('ALTER TABLE grades ADD CONSTRAINT fk_grades_subject
+                        FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE RESTRICT');
+                }
+                $pdo->exec('ALTER TABLE grades DROP COLUMN subject');
+            },
+        ],
+        // Attendance gains an optional subject. Existing rows keep subject_id
+        // NULL, which still means the whole day.
+        7 => [
+            function (PDO $pdo): void {
+                if (!hasColumn($pdo, 'attendance', 'subject_id')) {
+                    $pdo->exec('ALTER TABLE attendance ADD COLUMN subject_id INT UNSIGNED NULL AFTER attendance_date');
+                }
+                // A unique index ignores NULLs, so the key uses a stored column
+                // that turns "whole day" into 0.
+                if (!hasColumn($pdo, 'attendance', 'subject_key')) {
+                    $pdo->exec('ALTER TABLE attendance ADD COLUMN subject_key INT UNSIGNED
+                        AS (COALESCE(subject_id,0)) STORED AFTER subject_id');
+                }
+                // Same as for grades: keep an index on student_id in place while
+                // the unique key is swapped, so the foreign key never loses one.
+                if (hasIndex($pdo, 'attendance', 'uq_attendance')) {
+                    if (!hasIndex($pdo, 'attendance', 'tmp_att_student')) {
+                        $pdo->exec('ALTER TABLE attendance ADD INDEX tmp_att_student (student_id)');
+                    }
+                    $pdo->exec('ALTER TABLE attendance DROP INDEX uq_attendance');
+                }
+                $pdo->exec('ALTER TABLE attendance ADD UNIQUE KEY uq_attendance
+                    (student_id, attendance_date, subject_key)');
+                if (hasIndex($pdo, 'attendance', 'tmp_att_student')) {
+                    $pdo->exec('ALTER TABLE attendance DROP INDEX tmp_att_student');
+                }
+                if (!hasConstraint($pdo, 'attendance', 'fk_attendance_subject')) {
+                    $pdo->exec('ALTER TABLE attendance ADD CONSTRAINT fk_attendance_subject
+                        FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE RESTRICT');
+                }
+            },
+        ],
+        // Co-teachers. The existing single teacher becomes the adviser.
+        8 => [
+            "CREATE TABLE IF NOT EXISTS student_teachers (
+                student_id INT UNSIGNED NOT NULL,
+                teacher_id INT UNSIGNED NOT NULL,
+                is_adviser TINYINT(1) NOT NULL DEFAULT 0,
+                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (student_id, teacher_id),
+                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE,
+                FOREIGN KEY (teacher_id) REFERENCES users(id) ON DELETE RESTRICT,
+                INDEX idx_st_teacher (teacher_id)
+            ) ENGINE=InnoDB",
+            'INSERT IGNORE INTO student_teachers (student_id,teacher_id,is_adviser)
+                SELECT id, teacher_id, 1 FROM students',
+        ],
+        // Offline password recovery and the optional second factor.
+        9 => [
+            "CREATE TABLE IF NOT EXISTS password_resets (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                code_hash CHAR(64) NOT NULL UNIQUE,
+                user_id INT UNSIGNED NOT NULL,
+                created_by INT UNSIGNED NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                expires_at DATETIME NOT NULL,
+                used_at DATETIME NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE RESTRICT,
+                INDEX idx_reset_user (user_id, used_at)
+            ) ENGINE=InnoDB",
+            function (PDO $pdo): void {
+                if (!hasColumn($pdo, 'users', 'totp_secret')) {
+                    $pdo->exec('ALTER TABLE users ADD COLUMN totp_secret VARCHAR(64) NULL AFTER auth_version');
+                }
+                if (!hasColumn($pdo, 'users', 'totp_enabled')) {
+                    $pdo->exec('ALTER TABLE users ADD COLUMN totp_enabled TINYINT(1) NOT NULL DEFAULT 0 AFTER totp_secret');
+                }
+                $pdo->exec("ALTER TABLE record_audit MODIFY record_type
+                    ENUM('attendance','grade','profile','password','import','teacher') NOT NULL");
             },
         ],
     ];

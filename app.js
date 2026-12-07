@@ -78,3 +78,23 @@ document.querySelectorAll('[data-sheet-all]').forEach(button => {
         if (status_line) status_line.textContent = changed + ' students set to ' + status + '.';
     });
 });
+// The term switch submits as soon as a different term is picked. Without
+// JavaScript the noscript button does the same thing.
+document.querySelectorAll('select[data-auto-submit]').forEach(select => {
+    select.addEventListener('change', () => select.form?.requestSubmit?.() ?? select.form?.submit());
+});
+// Codes that are shown once: one click puts the value on the clipboard.
+document.querySelectorAll('[data-copy-text]').forEach(node => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn ghost copy-btn';
+    button.textContent = 'Copy';
+    button.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(node.textContent.trim());
+            button.textContent = 'Copied';
+        } catch { button.textContent = 'Select it manually'; }
+        setTimeout(() => { button.textContent = 'Copy'; }, 2500);
+    });
+    node.insertAdjacentElement('afterend', button);
+});

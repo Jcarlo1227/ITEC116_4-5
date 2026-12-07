@@ -15,6 +15,10 @@ if ($user['role'] !== 'teacher') abortRequest(403, 'Only teachers can download r
 $type = param('type');
 if (!in_array($type, ['attendance','grades','progress'], true)) abortRequest(400, 'Choose attendance, grades or progress.');
 
+// Downloads follow the term chosen in the app, so a file matches the screen
+// it was requested from.
+$termId = currentTermId();
+$termName = termLabel(findTerm($termId));
 $from = param('from'); $to = param('to');
 if ($from !== '' && !validDate($from)) abortRequest(400, 'The start date is not valid.');
 if ($to !== '' && !validDate($to)) abortRequest(400, 'The end date is not valid.');
@@ -33,34 +37,37 @@ if (param('student') !== '') {
 
 $rows = [];
 if ($type === 'attendance') {
-    $rows[] = ['Student ID','Name','Section','Date','Status'];
+    $rows[] = ['Student ID','Name','Section','Term','Date','Subject','Status'];
     foreach ($students as $student) {
-        foreach (attendanceRows((int)$student['id'], $from, $to) as $record) {
-            $rows[] = [$student['student_number'],$student['display_name'],$student['section'],$record['attendance_date'],$record['status']];
+        foreach (attendanceRows((int)$student['id'], $from, $to, $termId) as $record) {
+            $rows[] = [$student['student_number'],$student['display_name'],$student['section'],$termName,
+                $record['attendance_date'],$record['subject'] ?? 'Whole day',$record['status']];
         }
     }
 } elseif ($type === 'grades') {
-    $rows[] = array_merge(['Student ID','Name','Section','Subject'], GRADE_PERIODS, ['Weighted','Remark']);
+    $rows[] = array_merge(['Student ID','Name','Section','Term','Subject','Title','Units'], GRADE_PERIODS, ['Weighted','Remark']);
     foreach ($students as $student) {
-        $stats = summary((int)$student['id']);
+        $stats = summary((int)$student['id'], $termId);
         foreach ($stats['subjects'] as $name => $subject) {
             $periods = array_map(fn($period)=>isset($subject['periods'][$period]) ? number_format($subject['periods'][$period],2) : '', GRADE_PERIODS);
             $rows[] = array_merge(
-                [$student['student_number'],$student['display_name'],$student['section'],$name],
+                [$student['student_number'],$student['display_name'],$student['section'],$termName,
+                 $name,$subject['title'],number_format((float)$subject['units'],1)],
                 $periods,
                 [$subject['weighted'] === null ? '' : number_format($subject['weighted'],2), $subject['remark']]
             );
         }
     }
 } else {
-    $rows[] = ['Student ID','Name','Section','Recorded days','Counted days','Present','Attendance rate','Grade records','Average','Flags'];
-    foreach (classProgress((int)$user['id']) as $record) {
+    $rows[] = ['Student ID','Name','Section','Term','Recorded days','Counted days','Present','Attendance rate','Grade records','Units','GWA','Flags'];
+    foreach (classProgress((int)$user['id'], $termId) as $record) {
         $flags = array_filter(['Low attendance'=>$record['low_attendance'],'Low grades'=>$record['low_grades']]);
         $rows[] = [
-            $record['student_number'],$record['display_name'],$record['section'],
+            $record['student_number'],$record['display_name'],$record['section'],$termName,
             $record['recorded'],$record['counted'],$record['present'],
             $record['rate'] === null ? '' : $record['rate'],
             $record['grade_count'],
+            number_format((float)$record['units'],1),
             $record['average'] === null ? '' : number_format($record['average'],2),
             implode(' + ', array_keys($flags)),
         ];
